@@ -38,7 +38,6 @@
   <section class="pane" id="src" tabindex="0" aria-label="원본"></section>
   <section class="pane" id="dst" tabindex="0" aria-label="번역"></section>
 </main>
-<script src="https://accounts.google.com/gsi/client" async></script>
 <script>
 // OAuth 클라이언트 ID 는 공개돼도 되는 값 (허용한 주소에서만 동작)
 const CLIENT_ID = '580415989293-v8bm9mcl5fqv97vfjmueoejeqblr68vf.apps.googleusercontent.com';
@@ -233,21 +232,23 @@ async function start() {
   if (last) await open(+last);
 }
 
+// 팝업 차단을 피하려고 같은 창에서 구글로 갔다가 돌아온다
 $('login').onclick = () => {
-  if (!CLIENT_ID) return say('아직 구글 로그인 설정 전입니다(CLIENT_ID).');
-  if (!window.google) return say('구글 로그인 도구를 받는 중입니다. 잠시 뒤 다시 누르세요.');
-  say('로그인 창을 여는 중… 창이 안 보이면 주소창의 팝업 차단 표시나 뒤에 가려진 창을 확인하세요.');
-  google.accounts.oauth2.initTokenClient({
-    client_id: CLIENT_ID, scope: SCOPE,
-    error_callback: e => say(e.type === 'popup_failed_to_open' ? '팝업이 차단됐습니다. 이 사이트의 팝업을 허용한 뒤 다시 누르세요.' : e.type === 'popup_closed' ? '로그인 창이 닫혔습니다. 다시 누르세요.' : '로그인 오류: ' + e.type),
-    callback: r => {
-      if (!r.access_token) return say('로그인하지 못했습니다.');
-      token = r.access_token; sessionStorage.setItem('token', token);
-      if (book) { $('login').hidden = true; say('다시 로그인했습니다.'); open(book.n).catch(fail); }
-      else start().catch(fail);
-    },
-  }).requestAccessToken();
+  const state = crypto.randomUUID();
+  sessionStorage.setItem('state', state);
+  location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+    client_id: CLIENT_ID, redirect_uri: location.origin + location.pathname, response_type: 'token', scope: SCOPE, state,
+  });
 };
+// 돌아오면 주소의 # 뒤에 토큰이 붙어 있다. 내가 보낸 state 일 때만 받고 주소에서 바로 지운다
+const back = new URLSearchParams(location.hash.slice(1));
+let loginError = '';
+if (back.has('access_token') || back.has('error')) {
+  history.replaceState(null, '', location.pathname);
+  if (back.get('state') !== sessionStorage.getItem('state')) loginError = '로그인 확인에 실패했습니다. 다시 눌러 주세요.';
+  else if (back.has('error')) loginError = '로그인하지 못했습니다: ' + back.get('error');
+  else sessionStorage.setItem('token', token = back.get('access_token'));
+}
 $('book').onchange = e => e.target.value && open(+e.target.value).catch(fail);
 $('off').oninput = () => { follow(src); save(); };
 $('sync').onchange = () => follow(driver);
@@ -267,6 +268,7 @@ document.addEventListener('visibilitychange', async () => {
     if (positions[book.n]?.t > before) restore(positions[book.n]);
   } catch (e) { fail(e); }
 });
-if (token) start().catch(e => { $('login').hidden = false; fail(e); });
+if (loginError) say(loginError);
+else if (token) start().catch(e => { $('login').hidden = false; fail(e); });
 </script>
 </html>
