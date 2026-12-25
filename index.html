@@ -236,8 +236,10 @@ async function start() {
 $('login').onclick = () => {
   if (!CLIENT_ID) return say('아직 구글 로그인 설정 전입니다(CLIENT_ID).');
   if (!window.google) return say('구글 로그인 도구를 받는 중입니다. 잠시 뒤 다시 누르세요.');
+  say('로그인 창을 여는 중… 창이 안 보이면 주소창의 팝업 차단 표시나 뒤에 가려진 창을 확인하세요.');
   google.accounts.oauth2.initTokenClient({
     client_id: CLIENT_ID, scope: SCOPE,
+    error_callback: e => say(e.type === 'popup_failed_to_open' ? '팝업이 차단됐습니다. 이 사이트의 팝업을 허용한 뒤 다시 누르세요.' : e.type === 'popup_closed' ? '로그인 창이 닫혔습니다. 다시 누르세요.' : '로그인 오류: ' + e.type),
     callback: r => {
       if (!r.access_token) return say('로그인하지 못했습니다.');
       token = r.access_token; sessionStorage.setItem('token', token);
