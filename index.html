@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>원본·번역 대조</title>
+<style>
+  body { margin:0; height:100vh; height:100dvh; display:flex; flex-direction:column; font:14px system-ui,sans-serif; background:#eee; color:#111 }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:6px 10px; background:#fff; border-bottom:1px solid #ccc }
+  header input[type=number] { width:56px }
+  #book { max-width:100% }
+  main { flex:1; display:flex; min-height:0 }
+  .pane { flex:1; overflow-y:auto; position:relative; padding:0 10px 80vh; outline-offset:-2px }
+  #src { border-right:1px solid #bbb }
+  .page { margin:10px 0 }
+  .page h2 { margin:0; padding:4px 0; font-size:12px; font-weight:normal; color:#666 }
+  .img { background:#fff; width:100% }
+  .img img { display:block; width:100% }
+  #dst .page { background:#fff; padding:4px 18px 16px; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.8; font-size:var(--fs,17px) }
+  @media (max-width:700px) {
+    header { gap:6px 10px; padding:4px 8px; font-size:13px }
+    main { flex-direction:column }
+    .pane { padding:0 4px 40vh }
+    #src { border-right:0; border-bottom:3px solid #888 }
+    #dst .page { padding:4px 10px 12px }
+  }
+</style>
+<header>
+  <button id="login">구글 로그인</button>
+  <select id="book" hidden aria-label="책 고르기"><option value="">책 고르기…</option></select>
+  <label title="번역 쪽 번호 − 원본 쪽 번호">쪽 차이 <input type="number" id="off" value="0"></label>
+  <button id="align" title="양쪽을 같은 내용에 각각 스크롤해 놓고 누르세요">지금 화면을 같은 쪽으로</button>
+  <label><input type="checkbox" id="sync" checked> 함께 스크롤</label>
+  <label>글자 <input type="range" id="fs" min="13" max="26" value="17"></label>
+  <span id="msg" role="status">구글 로그인을 누르세요.</span>
+</header>
+<main>
+  <section class="pane" id="src" tabindex="0" aria-label="원본"></section>
+  <section class="pane" id="dst" tabindex="0" aria-label="번역"></section>
+</main>
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script>
+// OAuth 클라이언트 ID 는 공개돼도 되는 값 (허용한 주소에서만 동작)
+const CLIENT_ID = '';
+const SCOPE = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.appdata';
+const $ = id => document.getElementById(id);
+const src = $('src'), dst = $('dst');
+const say = t => $('msg').textContent = t;
+const fail = e => say('실패: ' + e.message);
+
+// ── 드라이브 ──
+let token = sessionStorage.getItem('token');
+const drive = {
+  async call(url, opts = {}) {
+    const res = await fetch('https://www.googleapis.com/' + url, { ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + token } });
+    if (res.status === 401) { sessionStorage.removeItem('token'); $('login').hidden = false; throw new Error('로그인이 만료됐습니다. 다시 로그인하세요.'); }
+    if (!res.ok) throw new Error('드라이브 ' + res.status);
+    return res;
+  },
+  async list(q, space = 'drive') {
+    const files = [];
+    let page = '';
+    do {
+      const p = new URLSearchParams({ q, spaces: space, pageSize: 1000, fields: 'nextPageToken,files(id,name)' });
+      if (page) p.set('pageToken', page);
+      const data = await (await this.call('drive/v3/files?' + p)).json();
+      files.push(...data.files); page = data.nextPageToken;
+    } while (page);
+    return files;
+  },
+  get(id) { return this.call(`drive/v3/files/${id}?alt=media`); },
+  async child(name, parent) {
+    const [f] = await this.list(`name='${name}' and trashed=false` + (parent ? ` and '${parent}' in parents` : ''));
+    if (!f) throw new Error(`드라이브에 '${name}' 이 없습니다.`);
+    return f.id;
+  },
+  // 읽은 위치는 앱 전용 숨김 공간(appDataFolder)에 둔다
+  posId: null,
+  async readPos() {
+    const [f] = await this.list("name='positions.json'", 'appDataFolder');
+    this.posId = f?.id;
+    return f ? (await this.get(f.id)).json() : {};
+  },
+  async writePos(data) {
+    if (!this.posId) this.posId = (await (await this.call('drive/v3/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'positions.json', parents: ['appDataFolder'] }) })).json()).id;
+    await this.call(`upload/drive/v3/files/${this.posId}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), keepalive: true });
+  },
+};
+
+// ── 화면 ──
+let books = [], root, book = null, pageIds = {}, driver = src, touched = false, resume, positions = {}, saveTimer;
+
+// "===== 12쪽 =====" 단위로 자름
+function parse(text) {
+  const parts = text.split(/^=+ *(\d+) *쪽 *=+ *$/m), out = [];
+  for (let i = 1; i < parts.length; i += 2) out.push([+parts[i], parts[i + 1].trim()]);
+  return out;
+}
+console.assert(JSON.stringify(parse('===== 1쪽 =====\r\na\r\n===== 3쪽 =====\nb')) === '[[1,"a"],[3,"b"]]', 'parse 자가점검 실패');
+
+// 여러 기기의 기록을 책마다 최근 것으로 합침
+const merge = (a, b) => { const out = { ...a }; for (const [n, p] of Object.entries(b)) if (!out[n] || p.t > out[n].t) out[n] = p; return out; };
+console.assert(merge({ 1: { t: 1 }, 2: { t: 5 } }, { 1: { t: 3 }, 2: { t: 4 } })[1].t === 3, 'merge 자가점검 실패');
+
+function section(pane, n, label) {
+  const d = document.createElement('div');
+  d.className = 'page'; d.dataset.n = n;
+  d.innerHTML = '<h2></h2>';
+  d.firstChild.textContent = label;
+  pane.append(d);
+  return d;
+}
+
+// 화면 맨 위에 걸친 쪽과, 그 쪽 안에서의 위치(0~1)
+function position(pane) {
+  const pages = pane.getElementsByClassName('page');
+  let lo = 0, hi = pages.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (pages[mid].offsetTop <= pane.scrollTop + 1) lo = mid; else hi = mid - 1;
+  }
+  const p = pages[lo];
+  return p && { n: +p.dataset.n, f: Math.min(1, Math.max(0, (pane.scrollTop - p.offsetTop) / p.offsetHeight)) };
+}
+
+function goTo(pane, n, f) {
+  let best;
+  for (const p of pane.getElementsByClassName('page')) { if (+p.dataset.n > n) break; best = p; }
+  if (best) pane.scrollTop = best.offsetTop + (+best.dataset.n === n ? f : 1) * best.offsetHeight;
+  else pane.scrollTop = 0;
+}
+
+function follow(from) {
+  const at = position(from);
+  if (!at || !$('sync').checked) return;
+  const off = +$('off').value || 0;
+  if (from === src) goTo(dst, at.n + off, at.f); else goTo(src, at.n - off, at.f);
+}
+
+function restore(pos) {
+  resume = pos; touched = false; driver = src;
+  $('off').value = pos ? pos.off : 0;
+  if (pos) goTo(src, pos.n, pos.f); else src.scrollTop = 0;
+  follow(src);
+}
+
+function save() {
+  const at = position(src);
+  if (!book || !at) return;
+  positions[book.n] = { n: at.n, f: at.f, off: +$('off').value || 0, t: Date.now() };
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    try {
+      positions = merge(await drive.readPos(), positions);   // 다른 기기가 쓴 다른 책 기록을 지우지 않게
+      await drive.writePos(positions);
+    } catch (e) { say('읽은 위치 저장 실패: ' + e.message); }
+  }, 1500);
+}
+
+for (const pane of [src, dst]) {
+  for (const ev of ['pointerenter', 'pointerdown', 'wheel', 'touchstart', 'focus'])
+    pane.addEventListener(ev, () => driver = pane, { passive: true });
+  for (const ev of ['pointerdown', 'wheel', 'touchstart', 'keydown'])
+    pane.addEventListener(ev, () => touched = true, { passive: true });
+  pane.addEventListener('scroll', () => {
+    if (pane !== driver) return;
+    follow(pane);
+    if (touched) save();
+  });
+}
+
+// 보이는 쪽 근처의 그림만 받고, 멀어지면 버림
+async function show(box) {
+  if (box.dataset.busy || box.firstChild) return;
+  box.dataset.busy = 1;
+  try {
+    const blob = await (await drive.get(pageIds[box.parentNode.dataset.n])).blob();
+    if (!box.dataset.near) return;
+    const img = new Image();
+    img.alt = box.parentNode.firstChild.textContent;
+    img.src = URL.createObjectURL(blob);
+    await img.decode();
+    box.style.aspectRatio = img.naturalWidth / img.naturalHeight;
+    box.replaceChildren(img);
+    if (!touched && resume) restore(resume); else follow(driver);
+  } finally { delete box.dataset.busy; }
+}
+
+const seen = new IntersectionObserver(entries => {
+  for (const { target: box, isIntersecting } of entries) {
+    if (isIntersecting) { box.dataset.near = 1; show(box).catch(fail); }
+    else { delete box.dataset.near; if (box.firstChild) { URL.revokeObjectURL(box.firstChild.src); box.replaceChildren(); } }
+  }
+}, { root: src, rootMargin: '150% 0px' });
+
+let opening = 0;
+async function open(n) {
+  const mine = ++opening;
+  const next = books.find(b => b.n === n);
+  if (!next) return;
+  book = null; seen.disconnect(); src.replaceChildren(); dst.replaceChildren();
+  $('book').value = n; say('여는 중…');
+  const folder = await drive.child(String(n).padStart(2, '0'), root);
+  const files = await drive.list(`'${folder}' in parents and trashed=false`);
+  const textId = files.find(f => f.name === 'text.txt')?.id;
+  const text = textId ? await (await drive.get(textId)).text() : '';
+  positions = merge(positions, await drive.readPos());
+  if (mine !== opening) return;   // 그 사이 다른 책을 고름
+  pageIds = {};
+  for (const f of files) { const m = f.name.match(/^p(\d+)\.jpg$/); if (m) pageIds[+m[1]] = f.id; }
+  for (const k of Object.keys(pageIds).map(Number).sort((a, b) => a - b)) {
+    const box = document.createElement('div');
+    box.className = 'img'; box.style.aspectRatio = next.ratio;
+    section(src, k, '원본 ' + k + '쪽').append(box);
+  }
+  for (const [k, body] of parse(text)) section(dst, k, '번역 ' + k + '쪽').append(body);
+  book = next;
+  restore(positions[n]);
+  for (const box of src.getElementsByClassName('img')) seen.observe(box);
+  say(`원본 ${src.childElementCount}쪽 · 번역 ${dst.childElementCount}쪽`);
+}
+
+async function start() {
+  $('login').hidden = true; say('책 목록 불러오는 중…');
+  root = await drive.child('web', await drive.child('원본번역_대조'));
+  books = await (await drive.get(await drive.child('books.json', root))).json();
+  positions = await drive.readPos();
+  $('book').length = 1;
+  for (const b of books) $('book').add(new Option(String(b.n).padStart(2, '0') + ' ' + b.title, b.n));
+  $('book').hidden = false; say('책을 고르세요.');
+  // 마지막에 읽던 책을 이어서 연다
+  const last = Object.keys(positions).sort((a, b) => positions[b].t - positions[a].t)[0];
+  if (last) await open(+last);
+}
+
+$('login').onclick = () => {
+  if (!CLIENT_ID) return say('아직 구글 로그인 설정 전입니다(CLIENT_ID).');
+  if (!window.google) return say('구글 로그인 도구를 받는 중입니다. 잠시 뒤 다시 누르세요.');
+  google.accounts.oauth2.initTokenClient({
+    client_id: CLIENT_ID, scope: SCOPE,
+    callback: r => {
+      if (!r.access_token) return say('로그인하지 못했습니다.');
+      token = r.access_token; sessionStorage.setItem('token', token);
+      if (book) { $('login').hidden = true; say('다시 로그인했습니다.'); open(book.n).catch(fail); }
+      else start().catch(fail);
+    },
+  }).requestAccessToken();
+};
+$('book').onchange = e => e.target.value && open(+e.target.value).catch(fail);
+$('off').oninput = () => { follow(src); save(); };
+$('sync').onchange = () => follow(driver);
+$('fs').oninput = e => { dst.style.setProperty('--fs', e.target.value + 'px'); follow(src); };
+$('align').onclick = () => {
+  const a = position(src), b = position(dst);
+  if (!a || !b) return;
+  $('off').value = b.n - a.n;
+  follow(src); save();
+};
+// 다른 기기에서 읽다 돌아오면 그 위치로
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden || !book) return;
+  try {
+    const before = positions[book.n]?.t || 0;
+    positions = merge(positions, await drive.readPos());
+    if (positions[book.n]?.t > before) restore(positions[book.n]);
+  } catch (e) { fail(e); }
+});
+if (token) start().catch(e => { $('login').hidden = false; fail(e); });
+</script>
+</html>
