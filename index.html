@@ -52,7 +52,7 @@ let token = sessionStorage.getItem('token');
 const drive = {
   async call(url, opts = {}) {
     const res = await fetch('https://www.googleapis.com/' + url, { ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + token } });
-    if (res.status === 401) { sessionStorage.removeItem('token'); $('login').hidden = false; throw new Error('로그인이 만료됐습니다. 다시 로그인하세요.'); }
+    if (res.status === 401) { sessionStorage.removeItem('token'); if (!renew()) $('login').hidden = false; throw new Error('로그인이 만료됐습니다. 다시 로그인하세요.'); }
     if (!res.ok) throw new Error('드라이브 ' + res.status);
     return res;
   },
@@ -228,31 +228,56 @@ async function start() {
   for (const b of books) $('book').add(new Option(String(b.n).padStart(2, '0') + ' ' + b.title, b.n));
   $('book').hidden = false; say('책을 고르세요.');
   // 마지막에 읽던 책을 이어서 연다
-  const last = Object.keys(positions).sort((a, b) => positions[b].t - positions[a].t)[0];
+  const last = sessionStorage.getItem('book') || Object.keys(positions).sort((a, b) => positions[b].t - positions[a].t)[0];
+  sessionStorage.removeItem('book');
+  if (!localStorage.getItem('hint')) drive.call('drive/v3/about?fields=user(emailAddress)')
+    .then(r => r.json()).then(d => localStorage.setItem('hint', d.user.emailAddress)).catch(() => {});
   if (last) await open(+last);
 }
 
 // 팝업 차단을 피하려고 같은 창에서 구글로 갔다가 돌아온다
-$('login').onclick = () => {
-  const state = crypto.randomUUID();
+function authUrl(extra) {
+  const state = crypto.randomUUID(), hint = localStorage.getItem('hint');
   sessionStorage.setItem('state', state);
-  location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+  return 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
     client_id: CLIENT_ID, redirect_uri: location.origin + location.pathname, response_type: 'token', scope: SCOPE, state,
+    ...(hint && { login_hint: hint }), ...extra,
   });
-};
+}
+$('login').onclick = () => location.href = authUrl();
+// 구글 토큰은 1시간짜리라, 구글에 로그인돼 있는 동안은 화면 없이(prompt=none) 새로 받는다
+function renew() {
+  if (!localStorage.getItem('auto') || Date.now() - (sessionStorage.getItem('renewed') || 0) < 60000) return false;
+  sessionStorage.setItem('renewed', Date.now());
+  if (book) sessionStorage.setItem('book', book.n);
+  location.replace(authUrl({ prompt: 'none' }));
+  return true;
+}
+// 만료 직전에 읽던 위치를 저장하고 갱신
+async function renewIfOld(margin) {
+  if (!token || Date.now() < sessionStorage.getItem('exp') - margin) return;
+  if (book && positions[book.n]) await drive.writePos(merge(await drive.readPos(), positions)).catch(() => {});
+  renew();
+}
+setInterval(() => document.hidden || renewIfOld(120000), 30000);
 // 돌아오면 주소의 # 뒤에 토큰이 붙어 있다. 내가 보낸 state 일 때만 받고 주소에서 바로 지운다
 const back = new URLSearchParams(location.hash.slice(1));
 let loginError = '';
 if (back.has('access_token') || back.has('error')) {
   history.replaceState(null, '', location.pathname);
   if (back.get('state') !== sessionStorage.getItem('state')) loginError = '로그인 확인에 실패했습니다. 다시 눌러 주세요.';
-  else if (back.has('error')) loginError = '로그인하지 못했습니다: ' + back.get('error');
-  else sessionStorage.setItem('token', token = back.get('access_token'));
+  else if (back.has('error')) { localStorage.removeItem('auto'); loginError = '다시 로그인해 주세요.'; }
+  else {
+    sessionStorage.setItem('token', token = back.get('access_token'));
+    sessionStorage.setItem('exp', Date.now() + back.get('expires_in') * 1000);
+    localStorage.setItem('auto', 1);
+  }
 }
 $('book').onchange = e => e.target.value && open(+e.target.value).catch(fail);
 $('off').oninput = () => { follow(src); save(); };
 $('sync').onchange = () => follow(driver);
-$('fs').oninput = e => { dst.style.setProperty('--fs', e.target.value + 'px'); follow(src); };
+$('fs').oninput = e => { localStorage.setItem('fs', e.target.value); dst.style.setProperty('--fs', e.target.value + 'px'); follow(src); };
+if (localStorage.getItem('fs')) { $('fs').value = localStorage.getItem('fs'); dst.style.setProperty('--fs', $('fs').value + 'px'); }
 $('align').onclick = () => {
   const a = position(src), b = position(dst);
   if (!a || !b) return;
@@ -261,7 +286,9 @@ $('align').onclick = () => {
 };
 // 다른 기기에서 읽다 돌아오면 그 위치로
 document.addEventListener('visibilitychange', async () => {
-  if (document.hidden || !book) return;
+  if (document.hidden) return;
+  await renewIfOld(600000);
+  if (!book) return;
   try {
     const before = positions[book.n]?.t || 0;
     positions = merge(positions, await drive.readPos());
@@ -269,6 +296,7 @@ document.addEventListener('visibilitychange', async () => {
   } catch (e) { fail(e); }
 });
 if (loginError) say(loginError);
-else if (token) start().catch(e => { $('login').hidden = false; fail(e); });
+else if (token && Date.now() < sessionStorage.getItem('exp')) start().catch(e => { $('login').hidden = false; fail(e); });
+else renew();
 </script>
 </html>
